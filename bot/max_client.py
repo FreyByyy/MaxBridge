@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+import html
 import logging
 import ssl
 import time
@@ -15,14 +16,18 @@ from pathlib import Path
 from typing import Any
 
 import aiohttp
+from pydantic import ValidationError
 from pymax import Client, ExtraConfig
+from pymax.exceptions import ApiError
+from pymax.protocol import Opcode
 
-from . import readonly_guard
+from . import pymax_compat, readonly_guard
 from .models import ADMIN, OWNER, Author, IncomingMessage, Media, Quote
 
 logger = logging.getLogger(__name__)
 
 readonly_guard.install()
+pymax_compat.install()
 
 TG_UPLOAD_LIMIT = 49 * 1024 * 1024
 CHAT_TTL = 10 * 60
@@ -32,6 +37,13 @@ MAX_MEMBERS = 2000
 SESSION_NAME = "session.db"
 RECONNECT_NOTICE_AFTER = 5 * 60
 OUTAGE_ALERT_AFTER = 10 * 60
+# Паузы перед новой попыткой, если клиент MAX остановился из-за ошибки. Последняя повторяется:
+# чаще входить нельзя — частые входы повышают риск блокировки аккаунта.
+RESTART_DELAYS = (60, 5 * 60, 15 * 60, 30 * 60)
+
+AUTH_OPCODES = {
+    int(op) for op in (Opcode.AUTH_REQUEST, Opcode.AUTH, Opcode.AUTH_CONFIRM, Opcode.AUTH_LOGIN_CHECK_PASSWORD)
+}
 
 MessageHandler = Callable[[IncomingMessage], Awaitable[None]]
 DeleteHandler = Callable[[int, list[int]], Awaitable[None]]
@@ -44,12 +56,14 @@ class Prompter:
     def __init__(self, notify: Notify) -> None:
         self.notify = notify
         self.waiting: str | None = None  # "code" | "password"
+        self.asked = False  # в этой попытке входа уже спрашивали код или пароль
         self._queue: asyncio.Queue[str] = asyncio.Queue()
 
     async def _ask(self, kind: str, text: str) -> str:
         while not self._queue.empty():
             self._queue.get_nowait()
         self.waiting = kind
+        self.asked = True
         await self.notify(text)
         try:
             return await self._queue.get()
@@ -115,6 +129,30 @@ def profile_username(user: Any) -> str | None:
     return nick
 
 
+def is_unsupported(attach: Any) -> bool:
+    return str(_str(getattr(attach, "type", ""))).startswith(pymax_compat.UNSUPPORTED_PREFIX)
+
+
+def attach_kind(attach: Any) -> str:
+    return str(_str(getattr(attach, "type", ""))).removeprefix(pymax_compat.UNSUPPORTED_PREFIX)
+
+
+def error_text(error: Exception) -> str:
+    """Причина для владельца — коротко и без содержимого сообщений MAX."""
+    if isinstance(error, ValidationError):
+        return f"MAX прислал данные в незнакомом формате: {pymax_compat.describe(error)[:300]}"
+    return f"{type(error).__name__}: {error}"[:500]
+
+
+def needs_login(error: Exception) -> bool:
+    """Сессия отозвана или не удался сам вход по коду — повторять без владельца бессмысленно."""
+    if not isinstance(error, ApiError):
+        return False
+    if error.opcode == Opcode.LOGIN:
+        return any(x in {"FAIL_LOGIN_TOKEN", "FAIL_LOGOUT_ALL"} for x in (error.error, error.message))
+    return error.opcode in AUTH_OPCODES
+
+
 def _ms_to_s(value: int) -> int:
     return value // 1000 if value > 10**11 else value
 
@@ -148,6 +186,7 @@ class MaxService:
         self._down_since: float | None = None
         self._outage_reported = False
         self._watchdog: asyncio.Task | None = None
+        self._failures = 0  # остановок клиента подряд, без успешного входа между ними
 
     # --- жизненный цикл -------------------------------------------------------------------------
 
@@ -164,6 +203,9 @@ class MaxService:
         self._announced = False
         self._down_since = None
         self._outage_reported = False
+        self._task = asyncio.create_task(self._run(phone), name="max-client")
+
+    def _new_client(self, phone: str) -> Client:
         client = Client(
             phone=phone,
             work_dir=str(self.work_dir),
@@ -173,18 +215,37 @@ class MaxService:
             extra_config=ExtraConfig(password_max_attempts=3, reconnect=True, reconnect_delay=5.0),
         )
         self._register(client)
-        self.client = client
-        self._task = asyncio.create_task(self._run(client), name="max-client")
+        return client
 
-    async def _run(self, client: Client) -> None:
-        try:
-            await client.start()
-        except asyncio.CancelledError:
-            raise
-        except Exception as e:  # noqa: BLE001 — сообщить владельцу о любой причине остановки
-            logger.exception("MAX-клиент остановился")
-            self.connected = False
-            await self.notify_owner(f"❌ Подключение к MAX остановлено: {type(e).__name__}: {e}\nВойти снова: /login")
+    async def _run(self, phone: str) -> None:
+        self._failures = 0
+        while True:
+            self.prompter.asked = False
+            self.client = client = self._new_client(phone)
+            try:
+                await client.start()
+                return
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:  # noqa: BLE001 — сообщить владельцу о любой причине остановки
+                logger.exception("MAX-клиент остановился")
+                reason = html.escape(error_text(e))
+                if not self.has_session or self.prompter.asked or needs_login(e):
+                    # Без владельца не обойтись, а сами мы только зря закажем новый код.
+                    self._give_up()
+                    await self.notify_owner(f"❌ Подключение к MAX остановлено: {reason}\nВойти снова: /login")
+                    return
+                self._disconnected()
+            delay = RESTART_DELAYS[min(self._failures, len(RESTART_DELAYS) - 1)]
+            self._failures += 1
+            if self._failures == 1:
+                self._outage_reported = True  # раз сказали о сбое — скажем и о возвращении
+                await self.notify_owner(
+                    f"⚠️ Сбой подключения к MAX: {reason}\n"
+                    f"Попробую снова через {max(1, round(delay / 60))} мин, дальше — всё реже. "
+                    "Напишу, когда получится."
+                )
+            await asyncio.sleep(delay)
 
     async def stop(self) -> None:
         if self.client is not None:
@@ -261,6 +322,8 @@ class MaxService:
 
     async def _connected(self, name: str) -> None:
         self.connected = True
+        self._failures = 0
+        self.prompter.asked = False
         down_since, self._down_since = self._down_since, None
         if self._watchdog is not None:
             self._watchdog.cancel()
@@ -278,6 +341,14 @@ class MaxService:
         if self._down_since is None:
             self._down_since = time.monotonic()
             self._watchdog = asyncio.create_task(self._watch_outage(), name="max-outage-watchdog")
+
+    def _give_up(self) -> None:
+        """Клиент остановлен насовсем: обещать переподключение больше нельзя."""
+        self.connected = False
+        self._down_since = None
+        if self._watchdog is not None:
+            self._watchdog.cancel()
+            self._watchdog = None
 
     async def _watch_outage(self) -> None:
         await asyncio.sleep(OUTAGE_ALERT_AFTER)
@@ -399,7 +470,7 @@ class MaxService:
             return None
         attaches = list(message.attaches or [])
         # Служебные сообщения («X вступил в группу» и т.п.) не пересылаем.
-        if any(str(_str(getattr(a, "type", ""))) == "CONTROL" for a in attaches):
+        if any(attach_kind(a) == "CONTROL" for a in attaches):
             return None
 
         chat = await self.get_chat(message.chat_id)
@@ -463,8 +534,12 @@ class MaxService:
         media: list[Media] = []
         extras: list[str] = []
         for a in attaches:
-            kind = str(_str(getattr(a, "type", "")))
-            if kind == "PHOTO":
+            kind = attach_kind(a)
+            if is_unsupported(a):
+                # Тип знакомый, но MAX прислал его в непонятном виде: полей может не быть.
+                if kind not in {"SHARE", "INLINE_KEYBOARD"}:
+                    extras.append(f"[вложение не распознано: {kind.lower()}]")
+            elif kind == "PHOTO":
                 media.append(Media("photo", url=a.base_url, width=a.width, height=a.height))
             elif kind == "VIDEO":
                 media.append(
