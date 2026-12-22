@@ -238,12 +238,12 @@ async def ai_set(message: Message, command: CommandObject, app: App) -> None:
     key = parts[2] if len(parts) > 2 and parts[2] != "-" else ""
     settings = AiSettings(base_url=parts[0], model=parts[1], api_key=key)
     try:
-        label = await classify_with_ai(settings, "Внимание! Завтра всем прибыть к 9:00.", "проверка", [])
+        answer = await classify_with_ai(settings, "Внимание! Завтра всем прибыть к 9:00.", "проверка", [])
     except AiError as e:
         await message.answer(f"❌ ИИ не ответил: {esc(str(e))}\nНастройки не сохранены.")
         return
     await app.settings.set_ai(settings)
-    await message.answer(f"✅ ИИ подключён ({esc(settings.model)}). Пробное сообщение он отнёс к: {label}.")
+    await message.answer(f"✅ ИИ подключён ({esc(settings.model)}). Пробное объявление он определил как: {answer}.")
 
 
 @router.message(Command("ai_off"), owner)

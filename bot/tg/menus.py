@@ -355,7 +355,9 @@ async def ai_menu(app: App) -> Screen:
         state = f"подключён\nАдрес: <code>{esc(ai.base_url)}</code>\nМодель: <code>{esc(ai.model)}</code>"
     text = (
         f"<b>🤖 ИИ для спорных сообщений</b>\n\n{state}\n\n"
-        "Подключить (любой OpenAI-совместимый API):\n"
+        "Подойдут чат-модели (любой OpenAI-совместимый API) и decision-модели: "
+        "они быстрее и дешевле, а если не уверены — сообщение придёт вам.\n\n"
+        "Подключить:\n"
         "<code>/ai адрес модель ключ</code>\n"
         "Примеры:\n"
         "<code>/ai https://api.openai.com/v1 gpt-4o-mini sk-...</code>\n"
@@ -363,6 +365,13 @@ async def ai_menu(app: App) -> Screen:
         "<code>/ai https://api.deepseek.com deepseek-chat sk-...</code>\n"
         "<code>/ai https://openrouter.ai/api/v1 модель sk-or-...</code>\n"
         "<code>/ai http://localhost:11434/v1 llama3.1 -</code> (Ollama, без ключа)\n\n"
+        "Decision-модели на OpenRouter:\n"
+        "<code>~perplexity/pplx-decider-latest:free</code> — бесплатно\n"
+        "<code>~typesafe/jev-latest</code>\n"
+        "<code>~google/gemini-decision-latest</code>\n"
+        "Напрямую, со своим ключом:\n"
+        "<code>/ai https://api.typesafe.ai/v1 jev-latest ключ</code>\n"
+        "<code>/ai https://generativelanguage.googleapis.com/v1beta gemini-decision-2 ключ</code>\n\n"
         "Сообщение с ключом бот сразу удалит из чата."
     )
     kb = InlineKeyboardBuilder()

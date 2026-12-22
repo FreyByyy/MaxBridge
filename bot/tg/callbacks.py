@@ -232,8 +232,8 @@ async def ai_action(call: CallbackQuery, app: App) -> None:
     if ai is None:
         return await call.answer("ИИ не подключён", show_alert=True)
     try:
-        label = await classify_with_ai(ai, "Спасибо, понял!", "проверка", [])
-        await call.answer(f"✅ Работает. «Спасибо, понял!» → {label}", show_alert=True)
+        answer = await classify_with_ai(ai, "Спасибо, понял!", "проверка", [])
+        await call.answer(f"✅ Работает. «Спасибо, понял!» → {answer}", show_alert=True)
     except AiError as e:
         await call.answer(f"❌ {e}"[:190], show_alert=True)
 

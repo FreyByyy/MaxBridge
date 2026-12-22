@@ -247,8 +247,10 @@ class Forwarder:
         ai = await self.settings.ai()
         if ai is not None:
             try:
-                label = await classify_with_ai(ai, msg.text, msg.chat_title, self.rules.rules.examples)
-                return label, "ai", verdict
+                answer = await classify_with_ai(ai, msg.text, msg.chat_title, self.rules.rules.examples)
+                if answer.sure:
+                    return answer.label, "ai", verdict
+                verdict.reasons.append(f"ИИ не уверен: {answer}")
             except AiError as e:
                 logger.warning("ИИ не ответил: %s", e)
                 if time.monotonic() - self._last_ai_error_notice > AI_ERROR_NOTIFY_EVERY:
