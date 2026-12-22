@@ -11,13 +11,14 @@ from aiogram.client.default import DefaultBotProperties
 from aiogram.types import BotCommand, BotCommandScopeAllPrivateChats, BotCommandScopeChat, LinkPreviewOptions
 
 from .app import App
+from .catchup import CatchUp
 from .config import load_config
 from .db import Database
 from .forwarder import Forwarder
 from .max_client import MaxService
 from .rules import RulesStore
 from .settings import Settings
-from .tg import callbacks, membership, private
+from .tg import callbacks, membership, menus, private
 
 logger = logging.getLogger("bot")
 
@@ -66,13 +67,19 @@ async def main() -> None:
         default=DefaultBotProperties(parse_mode="HTML", link_preview=LinkPreviewOptions(is_disabled=True)),
     )
     forwarder = Forwarder(bot, db, rules, settings, cfg)
+    catchup = CatchUp(db, forwarder, cfg)
+
+    async def notify_about_max(text: str, outage: bool = False) -> None:
+        await forwarder.notify_owner(text, reply_markup=menus.outage_keyboard() if outage else None)
+
     max_service = MaxService(
         work_dir=cfg.max_dir,
-        notify_owner=lambda text: forwarder.notify_owner(text),
+        notify_owner=notify_about_max,
         on_message=forwarder.on_new,
         on_edit=forwarder.on_edit,
         on_delete=forwarder.on_delete,
         show_online=cfg.max_show_online,
+        on_connected=catchup.on_connected,
     )
     forwarder.attach(max_service)
     app = App(cfg, bot, db, rules, settings, forwarder, max_service)
@@ -83,19 +90,21 @@ async def main() -> None:
     await bot.set_my_commands(TRUSTED_COMMANDS, scope=BotCommandScopeAllPrivateChats())
     await bot.set_my_commands(OWNER_COMMANDS, scope=BotCommandScopeChat(chat_id=cfg.owner_id))
 
+    await catchup.report_downtime()
     phone = await settings.max_phone()
     if phone and max_service.has_session:
         await max_service.start(phone)
     else:
         await forwarder.notify_owner("👋 Бот запущен. Чтобы подключить MAX: /login")
 
-    cleanup = asyncio.create_task(cleanup_loop(db))
+    background = [asyncio.create_task(cleanup_loop(db)), asyncio.create_task(catchup.heartbeat_loop())]
     try:
         await dp.start_polling(
             bot, allowed_updates=["message", "callback_query", "my_chat_member"]
         )
     finally:
-        cleanup.cancel()
+        for task in background:
+            task.cancel()
         await max_service.close()
         await db.close()
         await bot.session.close()

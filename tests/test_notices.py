@@ -11,12 +11,12 @@ from bot import max_client
 from bot.max_client import MaxService
 
 
-async def nothing(*_):  # noqa: ANN002, ANN201
+async def nothing(*_, **__):  # noqa: ANN002, ANN003, ANN201
     return None
 
 
 def service(tmp_path: Path, notes: list[str]) -> MaxService:
-    async def notify(text: str) -> None:
+    async def notify(text: str, **_) -> None:  # noqa: ANN003
         notes.append(text)
 
     return MaxService(tmp_path, notify, nothing, nothing, nothing)
@@ -124,3 +124,35 @@ async def test_asked_for_code_is_not_retried(tmp_path, monkeypatch):
     monkeypatch.setattr(svc, "_new_client", lambda phone: Asking(svc, []))
     await svc._run("+7")
     assert "/login" in notes[-1]
+
+
+async def test_retry_now_button(tmp_path, monkeypatch):
+    outcomes = [ValueError("раз"), ValueError("два"), "ok"]
+    svc, notes = restarting(tmp_path, monkeypatch, outcomes)
+    monkeypatch.setattr(max_client, "RESTART_DELAYS", (3600,))
+    assert "/login" in svc.retry_now()  # клиент не запущен
+    svc._task = asyncio.create_task(svc._run("+7"))
+    await asyncio.sleep(0.05)
+    assert "Слишком часто" in svc.retry_now() and len(outcomes) == 2
+
+    monkeypatch.setattr(max_client, "MANUAL_RETRY_COOLDOWN", 0)
+    assert svc.retry_now() == "Подключаюсь…"
+    await asyncio.sleep(0.05)
+    assert len(notes) == 2 and "два" in notes[1]  # на нажатие отвечаем, даже если снова сбой
+    svc.retry_now()
+    await asyncio.sleep(0.05)
+    assert svc.connected and svc.retry_now() == "MAX уже подключён"
+    await svc.stop()
+
+
+async def test_after_connect_hook_runs_and_cannot_break_client(tmp_path):
+    calls: list[int] = []
+
+    async def hook() -> None:
+        calls.append(1)
+        raise RuntimeError("досылка сломалась")
+
+    svc = MaxService(tmp_path, nothing, nothing, nothing, nothing, on_connected=hook)
+    await svc._connected("Я")
+    await asyncio.sleep(0.01)
+    assert calls == [1] and svc.connected

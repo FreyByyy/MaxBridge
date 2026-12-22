@@ -40,6 +40,9 @@ OUTAGE_ALERT_AFTER = 10 * 60
 # Паузы перед новой попыткой, если клиент MAX остановился из-за ошибки. Последняя повторяется:
 # чаще входить нельзя — частые входы повышают риск блокировки аккаунта.
 RESTART_DELAYS = (60, 5 * 60, 15 * 60, 30 * 60)
+# «Подключиться сейчас» — не чаще: каждая попытка для MAX — ещё один вход в аккаунт.
+MANUAL_RETRY_COOLDOWN = 60
+HISTORY_PAGE = 50
 
 AUTH_OPCODES = {
     int(op) for op in (Opcode.AUTH_REQUEST, Opcode.AUTH, Opcode.AUTH_CONFIRM, Opcode.AUTH_LOGIN_CHECK_PASSWORD)
@@ -47,7 +50,8 @@ AUTH_OPCODES = {
 
 MessageHandler = Callable[[IncomingMessage], Awaitable[None]]
 DeleteHandler = Callable[[int, list[int]], Awaitable[None]]
-Notify = Callable[[str], Awaitable[None]]
+# notify(text) или notify(text, outage=True) — во втором случае под сообщением нужны кнопки про сбой.
+Notify = Callable[..., Awaitable[Any]]
 
 
 class Prompter:
@@ -166,6 +170,7 @@ class MaxService:
         on_edit: MessageHandler,
         on_delete: DeleteHandler,
         show_online: bool = False,
+        on_connected: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
         self.work_dir = work_dir
         self.work_dir.mkdir(parents=True, exist_ok=True)
@@ -187,6 +192,11 @@ class MaxService:
         self._outage_reported = False
         self._watchdog: asyncio.Task | None = None
         self._failures = 0  # остановок клиента подряд, без успешного входа между ними
+        self._on_connected = on_connected
+        self._background: set[asyncio.Task] = set()
+        self._retry: asyncio.Event | None = None  # есть, пока клиент ждёт следующей попытки
+        self._manual_retry = False
+        self._attempt_at = float("-inf")
 
     # --- жизненный цикл -------------------------------------------------------------------------
 
@@ -221,6 +231,7 @@ class MaxService:
         self._failures = 0
         while True:
             self.prompter.asked = False
+            self._attempt_at = time.monotonic()
             self.client = client = self._new_client(phone)
             try:
                 await client.start()
@@ -238,14 +249,37 @@ class MaxService:
                 self._disconnected()
             delay = RESTART_DELAYS[min(self._failures, len(RESTART_DELAYS) - 1)]
             self._failures += 1
-            if self._failures == 1:
+            manual, self._manual_retry = self._manual_retry, False
+            self._retry = asyncio.Event()
+            if self._failures == 1 or manual:
                 self._outage_reported = True  # раз сказали о сбое — скажем и о возвращении
                 await self.notify_owner(
                     f"⚠️ Сбой подключения к MAX: {reason}\n"
                     f"Попробую снова через {max(1, round(delay / 60))} мин, дальше — всё реже. "
-                    "Напишу, когда получится."
+                    "Напишу, когда получится.",
+                    outage=True,
                 )
-            await asyncio.sleep(delay)
+            try:
+                await asyncio.wait_for(self._retry.wait(), delay)
+            except (asyncio.TimeoutError, TimeoutError):
+                pass
+            finally:
+                self._retry = None
+
+    def retry_now(self) -> str:
+        """«Подключиться сейчас»: прервать ожидание следующей попытки. Возвращает ответ на кнопку."""
+        if self.connected:
+            return "MAX уже подключён"
+        if not self.running:
+            return "Нужно войти заново: /login"
+        if self._retry is None:
+            return "Уже подключаюсь, подождите"
+        wait = MANUAL_RETRY_COOLDOWN - (time.monotonic() - self._attempt_at)
+        if wait > 0:
+            return f"Слишком часто — это повышает риск блокировки. Можно через {round(wait) or 1} с"
+        self._manual_retry = True
+        self._retry.set()
+        return "Подключаюсь…"
 
     async def stop(self) -> None:
         if self.client is not None:
@@ -279,6 +313,8 @@ class MaxService:
 
     async def close(self) -> None:
         await self.stop()
+        for task in list(self._background):
+            task.cancel()
         if self._http is not None:
             await self._http.close()
 
@@ -335,6 +371,19 @@ class MaxService:
             minutes = max(1, round((time.monotonic() - down_since) / 60)) if down_since else 0
             await self.notify_owner(f"✅ MAX снова на связи (не было ~{minutes} мин)")
         self._outage_reported = False
+        self._manual_retry = False
+        if self._on_connected is not None:
+            # Отдельной задачей: досылка может идти минуты, а события MAX ждать не должны.
+            task = asyncio.create_task(self._after_connect(), name="max-after-connect")
+            self._background.add(task)
+            task.add_done_callback(self._background.discard)
+
+    async def _after_connect(self) -> None:
+        assert self._on_connected is not None
+        try:
+            await self._on_connected()
+        except Exception:  # noqa: BLE001
+            logger.exception("Ошибка после подключения к MAX")
 
     def _disconnected(self) -> None:
         self.connected = False
@@ -355,7 +404,9 @@ class MaxService:
         if not self.connected and self._down_since is not None:
             self._outage_reported = True
             minutes = round(OUTAGE_ALERT_AFTER / 60)
-            await self.notify_owner(f"⚠️ MAX недоступен уже {minutes} мин. Бот продолжает переподключаться.")
+            await self.notify_owner(
+                f"⚠️ MAX недоступен уже {minutes} мин. Бот продолжает переподключаться.", outage=True
+            )
 
     async def _dispatch(self, handler: MessageHandler, message: Any) -> None:
         try:
@@ -462,6 +513,34 @@ class MaxService:
     async def fetch_message(self, chat_id: int, msg_id: int) -> IncomingMessage | None:
         message = await self._require().get_message(chat_id=chat_id, message_id=msg_id)
         return await self.convert(message) if message is not None else None
+
+    @staticmethod
+    def is_edited(raw: Any) -> bool:
+        return str(_str(raw.status)) == "EDITED"
+
+    async def history(self, chat_id: int, since: int, limit: int) -> tuple[list[Any], bool]:
+        """Сообщения чата не старше since (unix, секунды), от старых к новым.
+
+        Второе значение — True, если подходящих больше limit: тогда возвращаются самые новые."""
+        client = self._require()
+        found: dict[int, Any] = {}
+        before: int | None = None
+        while True:
+            page = await client.fetch_history(chat_id=chat_id, from_time=before, backward=HISTORY_PAGE)
+            fresh = [m for m in page if m.id not in found]
+            recent = [m for m in fresh if _ms_to_s(int(m.time)) >= since]
+            for m in recent:
+                # В истории MAX не повторяет номер чата в каждом сообщении.
+                if m.chat_id is None:
+                    m.chat_id = chat_id
+                found[m.id] = m
+            # Дошли до границы, история кончилась или набрали с запасом — дальше листать незачем.
+            if not fresh or len(recent) < len(fresh) or len(found) > limit:
+                break
+            before = min(int(m.time) for m in fresh)
+        items = [m for m in found.values() if str(_str(m.status)) != "REMOVED"]
+        items.sort(key=lambda m: (int(m.time), m.id))
+        return items[-limit:], len(items) > limit
 
     # --- перевод сообщения PyMax -> IncomingMessage ---------------------------------------------
 

@@ -238,6 +238,16 @@ async def ai_action(call: CallbackQuery, app: App) -> None:
         await call.answer(f"❌ {e}"[:190], show_alert=True)
 
 
+# --- сбой MAX -----------------------------------------------------------------------------------
+
+
+@router.callback_query(F.data == "out:retry")
+async def outage_retry(call: CallbackQuery, app: App) -> None:
+    if not _is_owner(call, app):
+        return await call.answer("Нет доступа", show_alert=True)
+    await call.answer(app.max.retry_now(), show_alert=True)
+
+
 # --- модерация ----------------------------------------------------------------------------------
 
 

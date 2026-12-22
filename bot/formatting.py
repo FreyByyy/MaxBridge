@@ -22,6 +22,18 @@ def esc(text: str) -> str:
     return html.escape(text, quote=False)
 
 
+def duration(seconds: float) -> str:
+    """«5 мин», «3 ч 20 мин», «2 дн 4 ч»."""
+    minutes = max(int(seconds // 60), 0)
+    days, rest = divmod(minutes, 24 * 60)
+    hours, mins = divmod(rest, 60)
+    if days:
+        return f"{days} дн {hours} ч" if hours else f"{days} дн"
+    if hours:
+        return f"{hours} ч {mins} мин" if mins else f"{hours} ч"
+    return f"{mins} мин" if mins else "меньше минуты"
+
+
 def visible_len(html_text: str) -> int:
     """Длина текста так, как её считает Telegram (без тегов, с раскрытыми сущностями)."""
     return len(html.unescape(_TAG_RE.sub("", html_text)))

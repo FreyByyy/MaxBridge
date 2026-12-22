@@ -17,6 +17,7 @@ from typing import Any
 
 from pydantic import TypeAdapter, ValidationError
 from pymax.api.auth import service as auth_service
+from pymax.api.messages import service as messages_service
 from pymax.protocol import InboundFrame, Opcode
 from pymax.protocol.tcp.protocol import TcpProtocol
 from pymax.types.domain.attachments.unknown import KNOWN_ATTACHMENT_TYPES
@@ -128,6 +129,24 @@ def require_login_model(response: InboundFrame, model: type[Any]) -> Any:
     return _original_require(response, model)
 
 
+# --- списки сообщений (история) -----------------------------------------------------------------
+
+_original_parse_list = messages_service.parse_payload_list
+
+
+def parse_message_list(response: InboundFrame, key: Any, model: type[Any]) -> list[Any]:
+    """Как в PyMax, но одно нечитаемое сообщение не лишает нас всей истории чата."""
+    if model is not Message:
+        return _original_parse_list(response, key, model)
+    result = []
+    for item in (response.payload or {}).get(getattr(key, "value", key)) or []:
+        try:
+            result.append(Message.model_validate(item))
+        except ValidationError as e:
+            logger.warning("Сообщение из истории MAX пропущено: %s", describe(e))
+    return result
+
+
 # --- установка ----------------------------------------------------------------------------------
 
 _installed = False
@@ -152,6 +171,7 @@ def install() -> None:
 
     TcpProtocol.decode = decode  # type: ignore[method-assign]
     auth_service.require_payload_model = require_login_model
+    messages_service.parse_payload_list = parse_message_list
     _installed = True
 
 

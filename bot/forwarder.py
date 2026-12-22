@@ -7,7 +7,7 @@ import dataclasses
 import logging
 import time
 from collections import defaultdict
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from aiogram import Bot
 from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
@@ -65,6 +65,15 @@ PENDING = "pending"
 AI_ERROR_NOTIFY_EVERY = 3600
 # Сообщения старше момента включения источника — это история, её не пересылаем.
 HISTORY_GRACE = 60
+# Сколько сообщений истории просмотреть при досылке: в активном чате большинство уже пересланы.
+HISTORY_SCAN = 500
+
+
+@dataclasses.dataclass
+class CatchUpResult:
+    forwarded: int = 0
+    moderated: int = 0
+    truncated: bool = False  # пропущено больше, чем разрешено дослать
 
 
 @dataclasses.dataclass
@@ -113,7 +122,62 @@ class Forwarder:
             for msg_id in msg_ids:
                 await self._handle_delete(chat_id, msg_id)
 
-    async def _handle_new(self, msg: IncomingMessage) -> None:
+    async def catch_up(self, group: MaxGroup, since: int, limit: int) -> CatchUpResult:
+        """Досылает из истории MAX то, чего бот не видел, и обновляет изменённое без него."""
+        assert self.max is not None
+        result = CatchUpResult()
+        chat_id = group.max_chat_id
+        # Блокировка на весь чат: новые сообщения подождут и придут после пропущенных, по порядку.
+        async with self._locks[chat_id]:
+            since = max(since, group.enabled_at)
+            history, has_older = await self.max.history(chat_id, since, HISTORY_SCAN)
+            decisions = {raw.id: await self.db.get_decision(chat_id, raw.id) for raw in history}
+            unseen = [raw.id for raw in history if decisions[raw.id] is None]
+            allowed = set(unseen[-limit:])
+            result.truncated = len(unseen) > limit or (has_older and decisions[history[0].id] is None)
+            for raw in history:
+                if not self.max.connected:
+                    raise ConnectionError("связь с MAX оборвалась во время досылки")
+                decision = decisions[raw.id]
+                try:
+                    if raw.id in allowed:
+                        await self._catch_up_new(raw, result)
+                    elif decision is None:
+                        continue
+                    elif self.max.is_edited(raw):
+                        await self._catch_up_edited(raw, decision)
+                except Exception:  # noqa: BLE001 — одно сообщение не должно срывать досылку
+                    logger.exception("Не удалось дослать сообщение %s/%s", chat_id, raw.id)
+        return result
+
+    async def _catch_up_new(self, raw: Any, result: CatchUpResult) -> None:
+        assert self.max is not None
+        msg = await self.max.convert(raw)
+        if msg is None:
+            return
+        await self._handle_new(msg, silent=True)
+        if await self.db.get_forwarded(msg.chat_id, msg.msg_id):
+            result.forwarded += 1
+        elif await self.db.find_moderation(msg.chat_id, msg.msg_id):
+            result.moderated += 1
+
+    async def _catch_up_edited(self, raw: Any, decision: tuple[str, str, bool]) -> None:
+        # Когда именно изменили, MAX не говорит, поэтому трогаем только то, что люди уже видят:
+        # иначе каждое переподключение заново гоняло бы старые правки через классификатор и ИИ.
+        assert self.max is not None
+        pending = decision[1] == PENDING
+        if not pending and not await self.db.get_forwarded(raw.chat_id, raw.id):
+            return
+        msg = await self.max.convert(raw)
+        if msg is None:
+            return
+        if pending:
+            mod = await self.db.find_moderation(msg.chat_id, msg.msg_id)
+            if mod is None or mod.payload.get("text") == msg.text:
+                return
+        await self._handle_edit(msg)
+
+    async def _handle_new(self, msg: IncomingMessage, silent: bool = False) -> None:
         group = await self.db.get_group(msg.chat_id)
         if group is None:
             return
@@ -121,9 +185,9 @@ class Forwarder:
             return
         if await self.db.get_decision(msg.chat_id, msg.msg_id) is not None:
             return
-        await self._decide_and_route(msg, group)
+        await self._decide_and_route(msg, group, silent)
 
-    async def _decide_and_route(self, msg: IncomingMessage, group: MaxGroup) -> None:
+    async def _decide_and_route(self, msg: IncomingMessage, group: MaxGroup, silent: bool = False) -> None:
         category, decided_by, verdict = await self.decide(msg, group)
         logger.info(
             "MAX %s/%s «%s»: %s (%s%s)",
@@ -137,11 +201,11 @@ class Forwarder:
         if decided_by == PENDING:
             await self.db.set_decision(msg.chat_id, msg.msg_id, category, PENDING)
             kind = MODERATION_FULL if category == FULL_MODERATION else MODERATION_DISPUTED
-            await self.submit_moderation(msg, verdict, kind)
+            await self.submit_moderation(msg, verdict, kind, silent)
             return
         await self.db.set_decision(msg.chat_id, msg.msg_id, category, decided_by)
         if await self.should_forward(category, group):
-            await self.forward(msg, silent=self.is_silent(category, group))
+            await self.forward(msg, silent=silent or self.is_silent(category, group))
 
     @staticmethod
     def is_silent(category: str, group: MaxGroup) -> bool:
@@ -260,7 +324,8 @@ class Forwarder:
     async def _edit_holder(self, ref: ForwardedRef, msg: IncomingMessage, deleted: bool) -> None:
         show_title = len(await self.db.routes_to(ref.tg_chat_id)) > 1
         html = self._render_fitting(msg, deleted, show_title, CAPTION_LIMIT if ref.is_caption else TEXT_LIMIT)[0]
-        await self._set_html(ref, html)
+        if html != ref.html:
+            await self._set_html(ref, html)
 
     async def _set_html(self, ref: ForwardedRef, html: str) -> None:
         try:
@@ -507,12 +572,17 @@ class Forwarder:
         return kb.as_markup()
 
     async def submit_moderation(
-        self, msg: IncomingMessage, verdict: Verdict | None, kind: str = MODERATION_DISPUTED
+        self,
+        msg: IncomingMessage,
+        verdict: Verdict | None,
+        kind: str = MODERATION_DISPUTED,
+        silent: bool = False,
     ) -> None:
         mod_id = await self.db.add_moderation(msg.chat_id, msg.msg_id, msg.to_dict(), kind)
         sent = await self.notify_owner(
             self._moderation_html(mod_id, msg, False, verdict, None, kind),
             reply_markup=self._moderation_keyboard(mod_id, msg, kind),
+            disable_notification=silent or None,
         )
         if sent is not None:
             await self.db.set_moderation_msg(mod_id, sent.message_id)

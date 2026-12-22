@@ -23,6 +23,13 @@ def _back(kb: InlineKeyboardBuilder, to: str = "m:main") -> None:
     kb.button(text="⬅️ Назад", callback_data=to)
 
 
+def outage_keyboard() -> InlineKeyboardMarkup:
+    """Кнопки под сообщением о сбое MAX."""
+    kb = InlineKeyboardBuilder()
+    kb.button(text="🔄 Подключиться сейчас", callback_data="out:retry")
+    return kb.as_markup()
+
+
 async def main_menu(app: App) -> Screen:
     pending = len(await app.db.list_moderation())
     max_state = "🟢 подключён" if app.max.connected else "🔴 не подключён"
