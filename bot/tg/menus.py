@@ -27,6 +27,8 @@ def outage_keyboard() -> InlineKeyboardMarkup:
     """Кнопки под сообщением о сбое MAX."""
     kb = InlineKeyboardBuilder()
     kb.button(text="🔄 Подключиться сейчас", callback_data="out:retry")
+    kb.button(text="📢 Сообщить в чаты", callback_data="out:announce")
+    kb.adjust(1)
     return kb.as_markup()
 
 
@@ -51,6 +53,7 @@ async def main_menu(app: App) -> Screen:
     kb.button(text="🚪 Текст при выходе", callback_data="m:leave")
     kb.button(text=f"❓ Модерация ({pending})", callback_data="m:mod")
     kb.button(text="📊 Статистика", callback_data="m:stats")
+    kb.button(text="📣 Написать в чаты", callback_data="p:new")
     kb.adjust(2)
     return text, kb.as_markup()
 
@@ -385,10 +388,14 @@ async def max_menu(app: App) -> Screen:
         f"Телефон: {esc(phone) if phone else '—'}\n"
         f"Сессия сохранена: {'да' if app.max.has_session else 'нет'}\n\n"
         "/login [телефон] — войти (код придёт в MAX/SMS, пришлите его сюда)\n"
-        "/logout — выйти и удалить сессию"
+        "/logout — выйти и удалить сессию\n"
+        "/outage_text — что писать в чаты о сбое MAX"
     )
     kb = InlineKeyboardBuilder()
+    if not app.max.connected and phone:
+        kb.attach(InlineKeyboardBuilder.from_markup(outage_keyboard()))
     _back(kb)
+    kb.adjust(1)
     return text, kb.as_markup()
 
 

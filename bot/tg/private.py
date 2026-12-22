@@ -89,6 +89,8 @@ async def help_(message: Message, app: App) -> None:
             "/status — состояние\n"
             "/login [телефон], /logout — аккаунт MAX\n"
             "/chats — чаты Telegram и что в них пересылать\n"
+            "/post — написать в чаты от имени бота\n"
+            "/outage_text текст — что писать в чаты о сбое MAX\n"
             "/kw, /kw_add, /kw_del, /skw_add, /skw_del, /dkw_add, /dkw_del — слова\n"
             "/stop_add, /stop_del — стоп-слова (никогда не пересылать)\n"
             "/stats — статистика за 7 дней\n"
@@ -359,6 +361,7 @@ async def owner_text(message: Message, app: App) -> None:
     state = app.waiting.get(message.from_user.id)
     if text.lower() == "отмена":
         app.waiting.pop(message.from_user.id, None)
+        app.draft = None
         await message.answer("Отменено.", reply_markup=ReplyKeyboardRemove())
         return
     if state == "phone":

@@ -16,15 +16,18 @@ from .config import load_config
 from .db import Database
 from .forwarder import Forwarder
 from .max_client import MaxService
+from .posts import Posts
 from .rules import RulesStore
 from .settings import Settings
 from .tg import callbacks, membership, menus, private
+from .tg import posts as posts_ui
 
 logger = logging.getLogger("bot")
 
 OWNER_COMMANDS = [
     BotCommand(command="menu", description="Меню настроек"),
     BotCommand(command="status", description="Состояние"),
+    BotCommand(command="post", description="Написать в чаты"),
     BotCommand(command="chats", description="Чаты Telegram и источники"),
     BotCommand(command="login", description="Войти в MAX"),
     BotCommand(command="kw", description="Ключевые слова"),
@@ -68,6 +71,14 @@ async def main() -> None:
     )
     forwarder = Forwarder(bot, db, rules, settings, cfg)
     catchup = CatchUp(db, forwarder, cfg)
+    posts = Posts(bot, db, settings, cfg)
+
+    async def on_max_connected() -> None:
+        try:
+            await posts.resolve_outage()
+        except Exception:  # noqa: BLE001 — досылка важнее объявления
+            logger.exception("Не удалось закрыть объявление о сбое")
+        await catchup.on_connected()
 
     async def notify_about_max(text: str, outage: bool = False) -> None:
         await forwarder.notify_owner(text, reply_markup=menus.outage_keyboard() if outage else None)
@@ -79,13 +90,13 @@ async def main() -> None:
         on_edit=forwarder.on_edit,
         on_delete=forwarder.on_delete,
         show_online=cfg.max_show_online,
-        on_connected=catchup.on_connected,
+        on_connected=on_max_connected,
     )
     forwarder.attach(max_service)
-    app = App(cfg, bot, db, rules, settings, forwarder, max_service)
+    app = App(cfg, bot, db, rules, settings, forwarder, max_service, posts)
 
     dp = Dispatcher(app=app)
-    dp.include_routers(membership.router, private.router, callbacks.router)
+    dp.include_routers(membership.router, posts_ui.router, private.router, callbacks.router)
 
     await bot.set_my_commands(TRUSTED_COMMANDS, scope=BotCommandScopeAllPrivateChats())
     await bot.set_my_commands(OWNER_COMMANDS, scope=BotCommandScopeChat(chat_id=cfg.owner_id))
@@ -97,7 +108,9 @@ async def main() -> None:
     else:
         await forwarder.notify_owner("👋 Бот запущен. Чтобы подключить MAX: /login")
 
-    background = [asyncio.create_task(cleanup_loop(db)), asyncio.create_task(catchup.heartbeat_loop())]
+    background = [
+        asyncio.create_task(loop) for loop in (cleanup_loop(db), catchup.heartbeat_loop(), posts.timer_loop())
+    ]
     try:
         await dp.start_polling(
             bot, allowed_updates=["message", "callback_query", "my_chat_member"]

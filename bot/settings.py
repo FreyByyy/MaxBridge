@@ -9,6 +9,8 @@ from .models import MEDIA_KINDS
 
 DEFAULT_LEAVE_MESSAGE = "Этот бот работает только в чатах, куда его добавил владелец или доверенный пользователь. До свидания!"
 
+DEFAULT_OUTAGE_TEXT = "Пересылка из MAX временно не работает. Уже чиним"
+
 
 class Settings:
     def __init__(self, db: Database, cfg: Config) -> None:
@@ -51,6 +53,12 @@ class Settings:
 
     async def set_leave_message(self, text: str) -> None:
         await self.db.set_setting("leave_message", text)
+
+    async def outage_text(self) -> str:
+        return str(await self.db.get_setting("outage_text", DEFAULT_OUTAGE_TEXT))
+
+    async def set_outage_text(self, text: str) -> None:
+        await self.db.set_setting("outage_text", text)
 
     async def ai(self) -> AiSettings | None:
         stored = await self.db.get_setting("ai")

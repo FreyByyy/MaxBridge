@@ -92,6 +92,24 @@ CREATE TABLE IF NOT EXISTS moderation (
     created_at   INTEGER NOT NULL,
     UNIQUE (max_chat_id, max_msg_id)
 );
+
+-- Сообщения бота «от себя»: послания владельца и объявления о сбое MAX.
+CREATE TABLE IF NOT EXISTS posts (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind       TEXT NOT NULL,
+    html       TEXT NOT NULL,
+    has_media  INTEGER NOT NULL DEFAULT 0,
+    active     INTEGER NOT NULL DEFAULT 0,
+    started_at INTEGER NOT NULL,
+    created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS post_messages (
+    post_id    INTEGER NOT NULL,
+    tg_chat_id INTEGER NOT NULL,
+    tg_msg_id  INTEGER NOT NULL,
+    PRIMARY KEY (tg_chat_id, tg_msg_id)
+);
 """
 
 # Столбцы, добавленные после первого выпуска: в старой bot.db их нет, и CREATE TABLE IF NOT EXISTS
@@ -109,6 +127,8 @@ MIGRATIONS = {
 GROUP_FLAGS = {"forward_announcements", "forward_dialogs", "full_moderation", "silent_dialogs"}
 MODERATION_DISPUTED = "disputed"
 MODERATION_FULL = "full"
+POST_OWNER = "owner"
+POST_OUTAGE = "outage"
 
 
 @dataclass
@@ -129,6 +149,26 @@ class ForwardedRef:
     text_holder: bool
     is_caption: bool
     html: str = ""
+
+
+@dataclass
+class Post:
+    id: int
+    kind: str
+    html: str
+    has_media: bool
+    active: bool  # у объявления о сбое: таймер ещё идёт
+    started_at: int
+
+    @property
+    def is_owner_post(self) -> bool:
+        return self.kind == POST_OWNER
+
+
+@dataclass
+class PostRef:
+    tg_chat_id: int
+    tg_msg_id: int
 
 
 @dataclass
@@ -283,7 +323,7 @@ class Database:
         await self._exec("DELETE FROM routes WHERE tg_chat_id = ?", (tg_chat_id,))
 
     async def migrate_tg_chat(self, old_id: int, new_id: int) -> None:
-        for table in ("tg_chats", "routes", "forwarded"):
+        for table in ("tg_chats", "routes", "forwarded", "post_messages"):
             await self.db.execute(f"UPDATE OR IGNORE {table} SET tg_chat_id = ? WHERE tg_chat_id = ?", (new_id, old_id))
         await self.db.commit()
 
@@ -408,7 +448,57 @@ class Database:
             "WHERE m.max_chat_id = max_messages.max_chat_id AND m.max_msg_id = max_messages.max_msg_id)",
             (cutoff,),
         )
+        await self.db.execute("DELETE FROM posts WHERE created_at < ? AND active = 0", (cutoff,))
+        await self.db.execute("DELETE FROM post_messages WHERE post_id NOT IN (SELECT id FROM posts)")
         await self.db.commit()
+
+    # --- послания и объявления ------------------------------------------------------------------
+
+    async def add_post(self, kind: str, html: str, has_media: bool, started_at: int | None = None) -> int:
+        cur = await self.db.execute(
+            "INSERT INTO posts (kind, html, has_media, active, started_at, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+            (kind, html, int(has_media), int(kind == POST_OUTAGE), started_at or now(), now()),
+        )
+        await self.db.commit()
+        assert cur.lastrowid is not None
+        return cur.lastrowid
+
+    async def get_post(self, post_id: int) -> Post | None:
+        row = await self._one("SELECT * FROM posts WHERE id = ?", (post_id,))
+        return _post(row) if row else None
+
+    async def active_outage(self) -> Post | None:
+        row = await self._one("SELECT * FROM posts WHERE kind = ? AND active = 1 ORDER BY id DESC", (POST_OUTAGE,))
+        return _post(row) if row else None
+
+    async def update_post_html(self, post_id: int, html: str) -> None:
+        await self._exec("UPDATE posts SET html = ? WHERE id = ?", (html, post_id))
+
+    async def close_post(self, post_id: int) -> None:
+        await self._exec("UPDATE posts SET active = 0 WHERE id = ?", (post_id,))
+
+    async def delete_post(self, post_id: int) -> None:
+        await self._exec("DELETE FROM post_messages WHERE post_id = ?", (post_id,))
+        await self._exec("DELETE FROM posts WHERE id = ?", (post_id,))
+
+    async def add_post_message(self, post_id: int, tg_chat_id: int, tg_msg_id: int) -> None:
+        await self._exec("INSERT OR REPLACE INTO post_messages VALUES (?, ?, ?)", (post_id, tg_chat_id, tg_msg_id))
+
+    async def post_messages(self, post_id: int) -> list[PostRef]:
+        rows = await self._all("SELECT * FROM post_messages WHERE post_id = ? ORDER BY tg_chat_id", (post_id,))
+        return [PostRef(r["tg_chat_id"], r["tg_msg_id"]) for r in rows]
+
+    async def drop_post_message(self, ref: PostRef) -> None:
+        await self._exec(
+            "DELETE FROM post_messages WHERE tg_chat_id = ? AND tg_msg_id = ?", (ref.tg_chat_id, ref.tg_msg_id)
+        )
+
+    async def chats_with_routes(self) -> list[int]:
+        rows = await self._all(
+            "SELECT DISTINCT r.tg_chat_id FROM routes r JOIN tg_chats c ON c.tg_chat_id = r.tg_chat_id "
+            "ORDER BY r.tg_chat_id"
+        )
+        return [r["tg_chat_id"] for r in rows]
 
     # --- moderation -----------------------------------------------------------------------------
 
@@ -449,6 +539,17 @@ class Database:
 
     async def remove_moderation(self, mod_id: int) -> None:
         await self._exec("DELETE FROM moderation WHERE id = ?", (mod_id,))
+
+
+def _post(row: aiosqlite.Row) -> Post:
+    return Post(
+        id=row["id"],
+        kind=row["kind"],
+        html=row["html"],
+        has_media=bool(row["has_media"]),
+        active=bool(row["active"]),
+        started_at=row["started_at"],
+    )
 
 
 def _moderation(row: aiosqlite.Row) -> Moderation:

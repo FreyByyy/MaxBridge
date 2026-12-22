@@ -244,7 +244,7 @@ class MaxService:
                 if not self.has_session or self.prompter.asked or needs_login(e):
                     # Без владельца не обойтись, а сами мы только зря закажем новый код.
                     self._give_up()
-                    await self.notify_owner(f"❌ Подключение к MAX остановлено: {reason}\nВойти снова: /login")
+                    await self.notify_owner(f"❌ Подключение к MAX остановлено: {reason}\nВойти снова: /login", outage=True)
                     return
                 self._disconnected()
             delay = RESTART_DELAYS[min(self._failures, len(RESTART_DELAYS) - 1)]
