@@ -7,7 +7,7 @@ import re
 
 from aiogram import F, Router
 from aiogram.exceptions import TelegramAPIError
-from aiogram.filters import Command, CommandObject, CommandStart
+from aiogram.filters import Command, CommandObject, CommandStart, Filter
 from aiogram.types import (
     KeyboardButton,
     KeyboardButtonRequestUsers,
@@ -28,7 +28,9 @@ router.message.filter(F.chat.type == "private")
 PHONE_RE = re.compile(r"^\+?\d[\d\s()-]{8,}$")
 
 
-class OwnerOnly:
+class OwnerOnly(Filter):
+    # Наследование от Filter обязательно: у обычного класса aiogram не ждёт async __call__,
+    # получает «истинную» корутину и пропускает кого угодно.
     async def __call__(self, message: Message, app: App) -> bool:
         return app.is_owner(message.from_user.id if message.from_user else None)
 
